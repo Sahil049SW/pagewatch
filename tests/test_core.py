@@ -1,0 +1,225 @@
+import asyncio
+import json
+
+import pytest
+
+from pagewatch import core
+from pagewatch.core import Cursor, Ledger, RequestInfo, UnconsumedCursorError, normalize_url
+
+H = "https://api.test/items"
+
+
+def tok(token, url=H):
+    scope, _ = normalize_url(url)
+    return Cursor("next_cursor", scope, token, None, url, token)
+
+
+def url_cursor(target, source=H):
+    scope, pairs = normalize_url(target)
+    return Cursor("next", scope, None, pairs, source, target)
+
+
+def req(url, body=None, ctype=None):
+    return RequestInfo(url, ctype, body)
+
+
+# --- normalization -----------------------------------------------------------------
+def test_normalize_case_port_fragment_order():
+    a = normalize_url("HTTPS://API.Test:443/items?b=2&a=1#frag")
+    b = normalize_url("https://api.test/items?a=1&b=2")
+    assert a == b
+
+
+def test_normalize_plus_vs_percent20():
+    assert normalize_url("https://h/p?q=a+b") == normalize_url("https://h/p?q=a%20b")
+
+
+def test_normalize_keeps_trailing_slash_and_nondefault_port():
+    assert normalize_url("https://h/p")[0] != normalize_url("https://h/p/")[0]
+    assert normalize_url("https://h:8443/p")[0] != normalize_url("https://h/p")[0]
+
+
+def test_normalize_relative_against_base():
+    scope, pairs = normalize_url("?page=2", base="https://h/items?x=1")
+    assert scope == ("https", "h", "/items") and pairs == {("page", "2")}
+
+
+# --- token matching ----------------------------------------------------------------
+def test_token_substring_is_not_a_match():
+    led = Ledger()
+    led.issue(tok("10"))
+    led.observe(req(H + "?cursor=100"))
+    led.observe(req(H + "?limit=100"))
+    assert len(led.unconsumed()) == 1
+
+
+def test_token_exact_decoded_query_match():
+    led = Ledger()
+    led.issue(tok("a b/c"))
+    led.observe(req(H + "?cursor=a%20b%2Fc"))
+    assert led.unconsumed() == []
+
+
+def test_token_requires_same_scope():
+    led = Ledger()
+    led.issue(tok("abc"))
+    led.observe(req("https://api.test/other?cursor=abc"))
+    led.observe(req("https://evil.test/items?cursor=abc"))
+    assert len(led.unconsumed()) == 1
+
+
+def test_token_known_collision_with_other_param_value():
+    # Documented limitation: any param whose value equals the token counts.
+    led = Ledger()
+    led.issue(tok("100"))
+    led.observe(req(H + "?limit=100"))
+    assert led.unconsumed() == []
+
+
+def test_token_in_json_body_leaf_including_nested_and_int():
+    led = Ledger()
+    led.issue(tok("abc"))
+    led.issue(tok("42"))
+    body = json.dumps({"query": "x", "variables": {"after": "abc", "n": [42]}}).encode()
+    led.observe(req(H, body, "application/json"))
+    assert led.unconsumed() == []
+
+
+def test_token_json_body_no_substring_and_keys_ignored():
+    led = Ledger()
+    led.issue(tok("abc"))
+    body = json.dumps({"abc": 1, "x": "abcdef"}).encode()
+    led.observe(req(H, body, "application/json"))
+    assert len(led.unconsumed()) == 1
+
+
+def test_token_form_body():
+    led = Ledger()
+    led.issue(tok("abc"))
+    led.observe(req(H, b"limit=10&cursor=abc", "application/x-www-form-urlencoded"))
+    assert led.unconsumed() == []
+
+
+@pytest.mark.parametrize("body,ctype", [
+    (b"\xff\xfe\x00", "application/json"),
+    (b"{not json", "application/json"),
+    (b"cursor=abc", "text/plain"),
+    (b"--x\r\ncursor abc", "multipart/form-data; boundary=x"),
+])
+def test_unparseable_or_unsupported_bodies_are_ignored(body, ctype):
+    led = Ledger()
+    led.issue(tok("abc"))
+    led.observe(req(H, body, ctype))
+    assert len(led.unconsumed()) == 1
+
+
+# --- URL matching --------------------------------------------------------------------
+def test_url_cursor_matches_reordered_query():
+    led = Ledger()
+    led.issue(url_cursor(H + "?cursor=x&limit=5"))
+    led.observe(req(H + "?limit=5&cursor=x"))
+    assert led.unconsumed() == []
+
+
+def test_url_cursor_subset_allows_extra_client_params():
+    led = Ledger()
+    led.issue(url_cursor(H + "?cursor=x"))
+    led.observe(req(H + "?cursor=x&api_key=k&limit=100"))
+    assert led.unconsumed() == []
+
+
+def test_url_cursor_different_value_or_path_does_not_match():
+    led = Ledger()
+    led.issue(url_cursor(H + "?cursor=x"))
+    led.observe(req(H + "?cursor=y"))
+    led.observe(req("https://api.test/other?cursor=x"))
+    assert len(led.unconsumed()) == 1
+
+
+# --- ledger behaviour ----------------------------------------------------------------
+def test_duplicate_issue_is_one_entry_and_consume_is_sticky():
+    led = Ledger()
+    led.issue(tok("abc"))
+    led.issue(tok("abc"))
+    assert len(led.entries) == 1 and next(iter(led.entries.values())).issued == 2
+    led.observe(req(H + "?cursor=abc"))
+    led.issue(tok("abc"))  # page re-fetched after consumption
+    assert led.unconsumed() == []
+
+
+def test_one_request_consumes_all_matches():
+    led = Ledger()
+    led.issue(tok("abc", "https://api.test/a"))
+    led.issue(tok("abc", "https://api.test/a?other=1"))  # same scope+token -> same entry
+    led.issue(url_cursor("https://api.test/a?cursor=abc"))
+    led.observe(req("https://api.test/a?cursor=abc"))
+    assert led.unconsumed() == []
+
+
+def test_link_and_next_pointing_at_same_url_collapse():
+    led = Ledger()
+    led.issue(url_cursor(H + "?cursor=x"))
+    led.issue(url_cursor(H + "?cursor=x"))
+    assert len(led.entries) == 1
+
+
+def test_exempt_entries_are_not_reported_and_exemption_only_loosens_never_tightens():
+    led = Ledger()
+    led.issue(tok("a"), exempt=True)
+    led.issue(tok("b"), exempt=False)
+    led.issue(tok("b"), exempt=True)
+    assert [e.cursor.token for e in led.unconsumed()] == ["b"]
+
+
+def test_requests_seen_counts():
+    led = Ledger()
+    led.observe(req(H))
+    led.observe(req(H))
+    assert led.requests_seen == 2
+
+
+# --- error message ---------------------------------------------------------------------
+def test_error_message_lists_cursors_and_truncates():
+    led = Ledger()
+    led.issue(tok("x" * 300))
+    led.issue(url_cursor(H + "?cursor=y"))
+    with pytest.raises(UnconsumedCursorError) as ei:
+        led.check()
+    msg = str(ei.value)
+    assert "2 pagination cursor(s)" in msg and "allow_partial" in msg
+    assert "x" * 300 not in msg and "…" in msg
+    assert "from https://api.test/items" in msg
+    assert isinstance(ei.value, AssertionError)
+
+
+# --- allow_partial / stack -----------------------------------------------------------
+def test_allow_partial_nests_and_resets():
+    assert core.partial_active() is False
+    with core.allow_partial():
+        with core.allow_partial():
+            assert core.partial_active() is True
+        assert core.partial_active() is True
+    assert core.partial_active() is False
+
+
+def test_allow_partial_inherited_by_asyncio_tasks():
+    async def child():
+        return core.partial_active()
+
+    async def main():
+        with core.allow_partial():
+            return await asyncio.create_task(child())
+
+    assert asyncio.run(main()) is True
+
+
+def test_start_stop_stack():
+    assert core.current() is None
+    outer = core.start()
+    inner = core.start()
+    assert core.current() is inner
+    core.stop()
+    assert core.current() is outer
+    core.stop()
+    assert core.current() is None
+    assert core.stop() is None

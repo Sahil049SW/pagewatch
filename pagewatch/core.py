@@ -1,0 +1,213 @@
+"""Ledger, URL/body matching and the global "active ledger" state. No httpx here."""
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import json
+from dataclasses import dataclass, field
+from typing import Any, Iterator, Literal
+from urllib.parse import parse_qsl, urljoin, urlsplit
+
+Scope = tuple[str, str, str]  # (scheme, netloc, path)
+Pairs = frozenset  # frozenset[tuple[str, str]] of decoded query pairs
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_MAX_DEPTH = 20
+_TOKEN_SHOWN = 100
+
+
+def normalize_url(url: str, base: str | None = None) -> tuple[Scope, Pairs]:
+    """Resolve `url` against `base`, then split into a comparable scope and query pairs.
+
+    Scheme/host are lowercased, default ports and fragments dropped, the query is
+    decoded and order-insensitive. Trailing slashes in the path stay significant.
+    """
+    if base is not None:
+        url = urljoin(base, url)
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = host if port is None or _DEFAULT_PORTS.get(scheme) == port else f"{host}:{port}"
+    scope = (scheme, netloc, parts.path or "/")
+    return scope, frozenset(parse_qsl(parts.query, keep_blank_values=True))
+
+
+@dataclass(frozen=True)
+class Cursor:
+    kind: Literal["link", "next", "next_cursor", "nextPageToken"]
+    scope: Scope
+    token: str | None  # set for token cursors, None for URL cursors
+    query: Pairs | None  # set for URL cursors, None for token cursors
+    source_url: str  # request that produced it
+    target: str  # the token, or the absolute next URL (for messages)
+
+
+@dataclass
+class Entry:
+    cursor: Cursor
+    issued: int = 1
+    consumed: bool = False
+    exempt: bool = False
+
+
+@dataclass
+class RequestInfo:
+    url: str
+    content_type: str | None = None
+    body: bytes | None = None
+
+
+def _leaves(node: Any, out: set[str], depth: int) -> None:
+    if depth > _MAX_DEPTH:
+        return
+    if isinstance(node, str):
+        out.add(node)
+    elif isinstance(node, int) and not isinstance(node, bool):
+        out.add(str(node))
+    elif isinstance(node, dict):
+        for v in node.values():
+            _leaves(v, out, depth + 1)
+    elif isinstance(node, list):
+        for v in node:
+            _leaves(v, out, depth + 1)
+
+
+def _body_values(req: RequestInfo) -> set[str]:
+    """Exact string leaves of a JSON body, or values of a form body. Else empty."""
+    if not req.body:
+        return set()
+    ctype = (req.content_type or "").lower()
+    try:
+        text = req.body.decode("utf-8")
+    except UnicodeDecodeError:
+        return set()
+    out: set[str] = set()
+    if "json" in ctype:
+        try:
+            _leaves(json.loads(text), out, 0)
+        except ValueError:
+            pass
+    elif "x-www-form-urlencoded" in ctype:
+        out = {v for _, v in parse_qsl(text, keep_blank_values=True)}
+    return out
+
+
+def _key(c: Cursor) -> tuple:
+    if c.token is not None:
+        return ("tok", c.scope, c.token)
+    return ("url", c.scope, c.query)
+
+
+@dataclass
+class Ledger:
+    entries: dict[tuple, Entry] = field(default_factory=dict)
+    requests_seen: int = 0
+
+    def issue(self, c: Cursor, exempt: bool = False) -> None:
+        e = self.entries.get(_key(c))
+        if e is None:
+            self.entries[_key(c)] = Entry(c, exempt=exempt)
+        else:  # duplicate: one entry, `consumed` stays sticky
+            e.issued += 1
+            e.exempt = e.exempt and exempt
+
+    def observe(self, req: RequestInfo) -> None:
+        self.requests_seen += 1
+        scope, pairs = normalize_url(req.url)
+        values: set[str] | None = None
+        for e in self.entries.values():
+            c = e.cursor
+            if e.consumed or c.scope != scope:
+                continue
+            if c.token is not None:
+                if values is None:
+                    values = {v for _, v in pairs} | _body_values(req)
+                hit = c.token in values
+            else:
+                hit = c.query <= pairs  # stored pairs must all be present
+            if hit:
+                e.consumed = True
+
+    def unconsumed(self) -> list[Entry]:
+        return [e for e in self.entries.values() if not e.consumed and not e.exempt]
+
+    def check(self) -> None:
+        open_ = self.unconsumed()
+        if open_:
+            raise UnconsumedCursorError(open_)
+
+
+def _shorten(s: str) -> str:
+    return s if len(s) <= _TOKEN_SHOWN else s[: _TOKEN_SHOWN - 1] + "…"
+
+
+class UnconsumedCursorError(AssertionError):
+    def __init__(self, entries: list[Entry]):
+        self.entries = list(entries)
+        lines = [
+            f"pagewatch: {len(self.entries)} pagination cursor(s) issued but never followed "
+            "(wrap intentional early exits in pagewatch.allow_partial()):"
+        ]
+        for e in self.entries:
+            c = e.cursor
+            what = "rel=next" if c.kind == "link" else c.kind
+            lines.append(f"  - {what} {_shorten(c.target)!r} from {c.source_url}")
+        super().__init__("\n".join(lines))
+
+
+# --- active ledger (module global: threads/tasks started early still record) ---------
+_stack: list[Ledger] = []
+
+
+def start() -> Ledger:
+    led = Ledger()
+    _stack.append(led)
+    return led
+
+
+def stop() -> Ledger | None:
+    return _stack.pop() if _stack else None
+
+
+def current() -> Ledger | None:
+    return _stack[-1] if _stack else None
+
+
+# --- allow_partial (contextvar; does not cross ThreadPoolExecutor in v0.1) -----------
+_partial: contextvars.ContextVar[bool] = contextvars.ContextVar("pagewatch_partial", default=False)
+
+
+def partial_active() -> bool:
+    return _partial.get()
+
+
+@contextlib.contextmanager
+def allow_partial() -> Iterator[None]:
+    """Cursors issued inside this block are exempt from the unconsumed check."""
+    tok = _partial.set(True)
+    try:
+        yield
+    finally:
+        _partial.reset(tok)
+
+
+@contextlib.contextmanager
+def watch() -> Iterator[Ledger]:
+    """Use outside pytest: patch httpx, track cursors, raise on exit if any are open."""
+    from . import hooks
+
+    installed_here = hooks.install()
+    led = start()
+    try:
+        yield led
+    finally:
+        stop()
+        if installed_here:
+            hooks.uninstall()
+    led.check()

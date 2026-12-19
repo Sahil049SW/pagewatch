@@ -1,0 +1,176 @@
+import asyncio
+
+import httpx
+import pytest
+
+from pagewatch import core, hooks
+
+from conftest import fake_api
+
+BASE = "https://api.test"
+
+
+def walk(client):
+    out, cursor = [], None
+    while True:
+        r = client.get(f"{BASE}/items", params={"cursor": cursor} if cursor else None)
+        data = r.json()
+        out += data["items"]
+        cursor = data["next_cursor"]
+        if not cursor:
+            return out
+
+
+def test_full_walk_sync_is_clean(ledger):
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        assert walk(c) == [1, 2, 3, 4, 5]
+    assert ledger.unconsumed() == [] and ledger.requests_seen == 3
+
+
+def test_break_after_first_page_leaves_one_open(ledger):
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        c.get(f"{BASE}/items")
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_async_walk_and_early_exit(ledger):
+    async def run(full):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fake_api)) as c:
+            cursor = None
+            while True:
+                r = await c.get(f"{BASE}/items", params={"cursor": cursor} if cursor else None)
+                cursor = r.json()["next_cursor"]
+                if not cursor or not full:
+                    return
+
+    asyncio.run(run(full=True))
+    assert ledger.unconsumed() == []
+    asyncio.run(run(full=False))  # page 1 again: c2 is sticky-consumed, nothing new
+    assert ledger.unconsumed() == []
+
+
+def test_async_early_exit_is_flagged(ledger):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fake_api)) as c:
+            await c.get(f"{BASE}/items")
+
+    asyncio.run(run())
+    assert len(ledger.unconsumed()) == 1
+
+
+def test_callers_still_get_the_body(ledger):
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        r = c.get(f"{BASE}/items")
+        assert r.json()["items"] == [1, 2] and r.text and r.content
+
+
+def test_streamed_response_is_untouched_and_link_header_still_caught(ledger):
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"Link": f'<{BASE}/items?cursor=c2>; rel="next"', "content-type": "application/json"},
+            content=b'{"next_cursor": "should-not-be-read"}',
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        with c.stream("GET", f"{BASE}/items") as r:
+            assert b"".join(r.iter_bytes()) == b'{"next_cursor": "should-not-be-read"}'
+    (e,) = ledger.unconsumed()
+    assert e.cursor.kind == "link"  # body of a streamed response is never inspected
+
+
+def test_link_header_walk_with_client_params_consumes(ledger):
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(200, json={"items": [3]})
+        return httpx.Response(200, json={"items": [1]}, headers={"Link": f'<{BASE}/items?cursor=c2>; rel="next"'})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        r = c.get(f"{BASE}/items")
+        c.get(httpx.URL(r.links["next"]["url"]).copy_merge_params({"api_key": "k"}))  # extra param is fine
+    assert ledger.unconsumed() == []
+
+
+def test_post_body_cursor_consumes(ledger):
+    def handler(request):
+        import json
+
+        after = json.loads(request.content).get("after") if request.content else None
+        return httpx.Response(200, json={"next_cursor": None if after else "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.post(f"{BASE}/search", json={"q": "x"})
+        c.post(f"{BASE}/search", json={"q": "x", "after": "c2"})
+    assert ledger.unconsumed() == []
+
+
+def test_redirect_followed_inside_send_uses_final_request(ledger):
+    def handler(request):
+        if request.url.path == "/old":
+            return httpx.Response(307, headers={"location": f"{BASE}/items"})
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+        c.get(f"{BASE}/old")
+        c.get(f"{BASE}/items", params={"cursor": "c2"})
+    assert ledger.unconsumed() == []
+
+
+def test_allow_partial_exempts_cursors_issued_inside(ledger):
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        with core.allow_partial():
+            c.get(f"{BASE}/items")
+    assert ledger.unconsumed() == []
+
+
+def test_malformed_json_and_errors_do_not_break_the_call(ledger):
+    def handler(request):
+        if request.url.path == "/bad":
+            return httpx.Response(200, content=b"{oops", headers={"content-type": "application/json"})
+        return httpx.Response(500, json={"next_cursor": "ignored"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        assert c.get(f"{BASE}/bad").text == "{oops"
+        assert c.get(f"{BASE}/err").status_code == 500
+    assert ledger.entries == {}
+
+
+def test_internal_bug_never_breaks_user_request(ledger, monkeypatch):
+    monkeypatch.setattr(hooks, "detect", lambda *a, **k: 1 / 0)
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        assert c.get(f"{BASE}/items").status_code == 200
+
+
+def test_nothing_recorded_without_active_ledger():
+    hooks.install()
+    try:
+        with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+            assert c.get(f"{BASE}/items").status_code == 200
+        assert core.current() is None
+    finally:
+        hooks.uninstall()
+
+
+def test_install_uninstall_idempotent():
+    original = httpx.Client.send
+    assert hooks.install() is True and hooks.install() is False
+    assert httpx.Client.send is not original and hooks.is_installed()
+    hooks.uninstall()
+    hooks.uninstall()
+    assert httpx.Client.send is original and not hooks.is_installed()
+
+
+def test_watch_context_manager_raises_on_exit_and_restores_httpx():
+    import pagewatch
+
+    original = httpx.Client.send
+    with pytest.raises(pagewatch.UnconsumedCursorError):
+        with pagewatch.watch():
+            with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+                c.get(f"{BASE}/items")
+    assert httpx.Client.send is original and core.current() is None
+
+    with pagewatch.watch():  # full walk: no error
+        with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+            walk(c)
