@@ -3,16 +3,20 @@ from __future__ import annotations
 
 import functools
 import json
+import threading
 from typing import Any
 
 from . import core
 from .detectors import detect
 
 _orig: dict[str, Any] = {}
+_count = 0
+_lock = threading.Lock()
 
 
 def is_installed() -> bool:
-    return bool(_orig)
+    with _lock:
+        return _count > 0
 
 
 def _request_info(req: Any) -> core.RequestInfo:
@@ -85,24 +89,36 @@ def _wrap_async(orig: Any) -> Any:
 
 def install() -> bool:
     """Patch httpx. Returns True if newly installed, False if already installed or no httpx."""
-    if _orig:
-        return False
-    try:
-        import httpx
-    except ImportError:
-        return False
-    _orig["sync"] = httpx.Client.send
-    _orig["async"] = httpx.AsyncClient.send
-    httpx.Client.send = _wrap_sync(_orig["sync"])  # type: ignore[method-assign]
-    httpx.AsyncClient.send = _wrap_async(_orig["async"])  # type: ignore[method-assign]
-    return True
+    global _count
+    with _lock:
+        try:
+            import httpx
+        except ImportError:
+            return False
+        newly_installed = _count == 0
+        if newly_installed:
+            _orig["sync"] = httpx.Client.send
+            _orig["async"] = httpx.AsyncClient.send
+            _orig["sync_wrapper"] = _wrap_sync(_orig["sync"])
+            _orig["async_wrapper"] = _wrap_async(_orig["async"])
+            httpx.Client.send = _orig["sync_wrapper"]  # type: ignore[method-assign]
+            httpx.AsyncClient.send = _orig["async_wrapper"]  # type: ignore[method-assign]
+        _count += 1
+        return newly_installed
 
 
 def uninstall() -> None:
-    if not _orig:
-        return
-    import httpx
+    global _count
+    with _lock:
+        if _count == 0:
+            return
+        _count -= 1
+        if _count:
+            return
+        import httpx
 
-    httpx.Client.send = _orig["sync"]  # type: ignore[method-assign]
-    httpx.AsyncClient.send = _orig["async"]  # type: ignore[method-assign]
-    _orig.clear()
+        if httpx.Client.send is _orig["sync_wrapper"]:
+            httpx.Client.send = _orig["sync"]  # type: ignore[method-assign]
+        if httpx.AsyncClient.send is _orig["async_wrapper"]:
+            httpx.AsyncClient.send = _orig["async"]  # type: ignore[method-assign]
+        _orig.clear()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Literal
 from urllib.parse import parse_qsl, quote, quote_plus, urljoin, urlsplit
@@ -175,20 +176,56 @@ class UnconsumedCursorError(AssertionError):
 
 # --- active ledger (module global: threads/tasks started early still record) ---------
 _stack: list[Ledger] = []
+_stack_lock = threading.Lock()
+_owned: contextvars.ContextVar[tuple[tuple[Ledger, object], ...]] = contextvars.ContextVar(
+    "pagewatch_owned", default=()
+)
+
+
+def _owner() -> object:
+    try:
+        import asyncio
+
+        return (threading.get_ident(), asyncio.current_task())
+    except RuntimeError:
+        return (threading.get_ident(), None)
+
+
+def _own_current() -> Ledger | None:
+    owned = _owned.get()
+    if owned and owned[-1][1] == _owner():
+        return owned[-1][0]
+    return None
 
 
 def start() -> Ledger:
     led = Ledger()
-    _stack.append(led)
+    with _stack_lock:
+        _stack.append(led)
+    _owned.set(_owned.get() + ((led, _owner()),))
     return led
 
 
 def stop() -> Ledger | None:
-    return _stack.pop() if _stack else None
+    owned = _owned.get()
+    if not owned or owned[-1][1] != _owner():
+        return None
+    led = owned[-1][0]
+    _owned.set(owned[:-1])
+    with _stack_lock:
+        for i in range(len(_stack) - 1, -1, -1):
+            if _stack[i] is led:
+                del _stack[i]
+                break
+    return led
 
 
 def current() -> Ledger | None:
-    return _stack[-1] if _stack else None
+    owned = _owned.get()
+    if owned:
+        return owned[-1][0]
+    with _stack_lock:
+        return _stack[-1] if _stack else None
 
 
 # --- allow_partial (contextvar; does not cross ThreadPoolExecutor in v0.1) -----------
@@ -214,12 +251,16 @@ def watch() -> Iterator[Ledger]:
     """Use outside pytest: patch httpx, track cursors, raise on exit if any are open."""
     from . import hooks
 
-    installed_here = hooks.install()
-    led = start()
+    hooks.install()
+    led = _own_current()
+    owned = led is None
+    if led is None:
+        led = start()
     try:
         yield led
     finally:
-        stop()
-        if installed_here:
-            hooks.uninstall()
-    led.check()
+        if owned:
+            stop()
+        hooks.uninstall()
+    if owned:
+        led.check()

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 
 import pytest
 
@@ -295,3 +296,25 @@ def test_start_stop_stack():
     core.stop()
     assert core.current() is None
     assert core.stop() is None
+
+
+def test_stop_only_removes_ledger_started_in_this_context():
+    outer = core.start()
+    seen = {}
+
+    def worker():
+        seen["without_start"] = core.stop()
+        mine = core.start()
+        seen["stopped_mine"] = core.stop() is mine
+        seen["still_active"] = core.current()
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    try:
+        assert seen["without_start"] is None
+        assert seen["stopped_mine"] is True
+        assert seen["still_active"] is outer
+        assert core.current() is outer
+    finally:
+        core.stop()

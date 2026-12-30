@@ -26,7 +26,8 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    hooks.uninstall()
+    if _enabled(config):
+        hooks.uninstall()
 
 
 @pytest.hookimpl(wrapper=True)

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 
 import httpx
 import pytest
@@ -397,6 +398,148 @@ def test_install_uninstall_idempotent():
     hooks.uninstall()
     hooks.uninstall()
     assert httpx.Client.send is original and not hooks.is_installed()
+
+
+def test_overlapping_install_uninstall_across_threads():
+    original = httpx.Client.send
+    entered = threading.Event()
+    second_installed = threading.Event()
+    first_uninstalled = threading.Event()
+    seen = {}
+
+    def first():
+        seen["first"] = hooks.install()
+        entered.set()
+        second_installed.wait()
+        hooks.uninstall()
+        first_uninstalled.set()
+
+    def second():
+        entered.wait()
+        seen["second"] = hooks.install()
+        second_installed.set()
+        first_uninstalled.wait()
+        seen["still_installed"] = hooks.is_installed()
+        seen["still_patched"] = httpx.Client.send is not original
+        hooks.uninstall()
+
+    t1 = threading.Thread(target=first)
+    t2 = threading.Thread(target=second)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert seen == {
+        "first": True,
+        "second": False,
+        "still_installed": True,
+        "still_patched": True,
+    }
+    assert httpx.Client.send is original and not hooks.is_installed()
+
+
+def test_uninstall_leaves_later_patch_in_place():
+    original = httpx.Client.send
+    original_async = httpx.AsyncClient.send
+    hooks.install()
+    replacement = lambda *args, **kwargs: None
+    httpx.Client.send = replacement
+    try:
+        hooks.uninstall()
+        assert httpx.Client.send is replacement
+        assert httpx.AsyncClient.send is original_async
+        assert not hooks.is_installed()
+    finally:
+        httpx.Client.send = original
+        httpx.AsyncClient.send = original_async
+
+
+def test_overlapping_watch_threads_each_record_their_own_cursor():
+    import pagewatch
+
+    def handler(request):
+        token = "ca" if request.url.path == "/a" else "cb"
+        if request.url.params.get("cursor") == token:
+            return httpx.Response(200, json={"items": [token]})
+        return httpx.Response(200, json={"next_cursor": token})
+
+    barrier = threading.Barrier(2)
+    outcomes = {}
+    ledgers = {}
+
+    def run(name, path, token, follow):
+        try:
+            with pagewatch.watch() as led:
+                ledgers[name] = led
+                with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+                    barrier.wait()
+                    c.get(f"{BASE}{path}")
+                    if follow:
+                        c.get(f"{BASE}{path}", params={"cursor": token})
+                    barrier.wait()
+            outcomes[name] = "ok"
+        except pagewatch.UnconsumedCursorError as e:
+            outcomes[name] = e
+
+    t1 = threading.Thread(target=run, args=("pass", "/a", "ca", True))
+    t2 = threading.Thread(target=run, args=("fail", "/b", "cb", False))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert outcomes["pass"] == "ok"
+    assert isinstance(outcomes["fail"], pagewatch.UnconsumedCursorError)
+    assert [e.cursor.target for e in ledgers["pass"].entries.values()] == ["ca"]
+    assert [e.cursor.target for e in ledgers["fail"].entries.values()] == ["cb"]
+    assert ledgers["pass"].unconsumed() == []
+    assert [e.cursor.target for e in ledgers["fail"].unconsumed()] == ["cb"]
+
+
+def test_watch_records_from_threadpool_worker():
+    import pagewatch
+    from concurrent.futures import ThreadPoolExecutor
+
+    def work():
+        with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+            c.get(f"{BASE}/items")
+
+    with pytest.raises(pagewatch.UnconsumedCursorError) as ei:
+        with pagewatch.watch():
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(work).result()
+    assert [e.cursor.target for e in ei.value.entries] == ["c2"]
+
+
+def test_nested_watch_reuses_outer_ledger_for_inner_follow():
+    import pagewatch
+
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(200, json={"items": [3]})
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with pagewatch.watch() as outer:
+        with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+            c.get(f"{BASE}/items")
+            with pagewatch.watch() as inner:
+                assert inner is outer
+                c.get(f"{BASE}/items", params={"cursor": "c2"})
+    assert outer.unconsumed() == []
+
+
+def test_nested_watch_inner_exception_propagates_and_outer_checks():
+    import pagewatch
+
+    with pytest.raises(pagewatch.UnconsumedCursorError):
+        with pagewatch.watch() as outer:
+            with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+                c.get(f"{BASE}/items")
+                with pytest.raises(RuntimeError, match="boom"):
+                    with pagewatch.watch() as inner:
+                        assert inner is outer
+                        raise RuntimeError("boom")
+    assert outer.unconsumed()
 
 
 def test_watch_context_manager_raises_on_exit_and_restores_httpx():

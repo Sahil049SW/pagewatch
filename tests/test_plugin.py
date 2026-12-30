@@ -84,6 +84,24 @@ def test_real_bug():
     assert "the real failure" in out and "pagewatch:" not in out
 
 
+def test_unconfigure_disabled_leaves_active_install():
+    from pagewatch import hooks, pytest_plugin
+
+    class Config:
+        def getoption(self, name):
+            return False
+
+        def getini(self, name):
+            return False
+
+    hooks.install()
+    try:
+        pytest_plugin.pytest_unconfigure(Config())
+        assert hooks.is_installed()
+    finally:
+        hooks.uninstall()
+
+
 def test_plugin_is_registered_and_marker_known(pytester):
     r = pytester.runpytest_subprocess("--markers")
     assert "pagewatch_allow_partial" in r.stdout.str()
