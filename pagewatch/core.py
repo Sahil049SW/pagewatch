@@ -87,14 +87,15 @@ def _body_values(req: RequestInfo, tokens: list[str]) -> set[str]:
         forms = (t, quote_plus(t), quote(t, safe=""), escaped, escaped.replace("/", "\\/"))
         return any(f.encode("utf-8") in body for f in forms)
 
-    if not body or not any(t and token_in_body(t) for t in tokens):
+    if not body or not (b"\\u" in body or any(t and token_in_body(t) for t in tokens)):
         return set()
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
         return set()
     out: set[str] = set()
-    if text.lstrip().startswith(("{", "[")):
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[", '"', "-")) or stripped[:1].isdigit():
         try:
             _leaves(json.loads(text), out, 0)
         except ValueError:

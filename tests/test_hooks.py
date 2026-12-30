@@ -219,6 +219,43 @@ def test_json_cursor_detected_regardless_of_content_type(ledger, headers):
     assert e.cursor.target == "c2"
 
 
+@pytest.mark.parametrize("content", [
+    b'{"next\\u005fcursor": "c2"}',
+    b'\xef\xbb\xbf{"next_cursor": "c2"}',
+    '{"next_cursor": "c2"}'.encode("utf-16"),
+], ids=["escaped-key", "bom", "utf-16"])
+def test_json_cursor_detected_with_escaped_key_or_encoding(ledger, content):
+    def handler(request):
+        return httpx.Response(200, content=content, headers={"content-type": "application/json"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_non_2xx_response_body_is_not_parsed(ledger, monkeypatch):
+    calls = []
+    real_loads = json.loads
+
+    def counting_loads(*args, **kwargs):
+        calls.append(1)
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(hooks.json, "loads", counting_loads)
+
+    def handler(request):
+        return httpx.Response(
+            500,
+            content=b'{"next_cursor": "ignored"}',
+            headers={"content-type": "application/json"},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        assert c.get(f"{BASE}/items").status_code == 500
+    assert calls == []
+
+
 def test_plain_json_without_cursor_keys_skips_json_loads(ledger, monkeypatch):
     calls = []
     real_loads = json.loads

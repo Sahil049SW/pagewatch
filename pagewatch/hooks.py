@@ -31,11 +31,13 @@ def _request_info(req: Any) -> core.RequestInfo:
 def _body_json(response: Any) -> Any:
     try:
         content = response.content  # already read for non-streamed sends
-        if not content.lstrip().startswith(b"{"):
+        text = content.decode(json.detect_encoding(content), "surrogatepass")
+        if not text.lstrip().startswith("{"):
             return None
-        if not any(k in content for k in (b'"next_cursor"', b'"nextPageToken"', b'"next"')):
+        keys = ('"next_cursor"', '"nextPageToken"', '"next"')
+        if not any(k in text for k in keys) and "\\u" not in text:
             return None
-        return json.loads(content)
+        return json.loads(text)
     except Exception:
         return None
 
@@ -52,7 +54,9 @@ def _after(ledger: core.Ledger, request: Any, response: Any, streamed: bool) -> 
         final = response.request
         if str(final.url) != str(request.url):  # redirect followed inside send()
             ledger.observe(_request_info(final), response.status_code)
-        body = None if streamed else _body_json(response)
+        body = None
+        if not streamed and 200 <= response.status_code < 300:
+            body = _body_json(response)
         exempt = core.partial_active()
         for c in detect(str(final.url), response.status_code, response.headers, body):
             ledger.issue(c, exempt)

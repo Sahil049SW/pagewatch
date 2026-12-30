@@ -101,6 +101,18 @@ def test_token_form_body():
     assert led.unconsumed() == []
 
 
+@pytest.mark.parametrize("token,body", [
+    ("abc", b'"abc"'),
+    ("42", b"42"),
+    ("abc", b'{"cursor": "\\u0061bc"}'),
+], ids=["json-string", "json-int", "json-escaped"])
+def test_token_json_scalar_or_escaped_body(token, body):
+    led = Ledger()
+    led.issue(tok(token))
+    led.observe(req(H, body, "application/json"))
+    assert led.unconsumed() == []
+
+
 def test_large_request_body_without_token_is_not_decoded_or_parsed(monkeypatch):
     calls = {"decode": 0, "json": 0, "form": 0}
 
