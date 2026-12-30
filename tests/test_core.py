@@ -137,23 +137,65 @@ def test_url_cursor_different_value_or_path_does_not_match():
 
 
 # --- ledger behaviour ----------------------------------------------------------------
-def test_duplicate_issue_is_one_entry_and_consume_is_sticky():
+def test_duplicate_issue_is_one_entry_and_follows_are_counted():
     led = Ledger()
     led.issue(tok("abc"))
     led.issue(tok("abc"))
-    assert len(led.entries) == 1 and next(iter(led.entries.values())).issued == 2
+    entry = next(iter(led.entries.values()))
+    assert len(led.entries) == 1 and entry.issued == 2
     led.observe(req(H + "?cursor=abc"))
-    led.issue(tok("abc"))  # page re-fetched after consumption
+    assert len(led.unconsumed()) == 1
+    led.observe(req(H + "?cursor=abc"))
     assert led.unconsumed() == []
 
 
-def test_one_request_consumes_all_matches():
+def test_refetch_after_follow_reports_one_unconsumed():
+    led = Ledger()
+    led.issue(tok("c2"))
+    led.observe(req(H + "?cursor=c2"))
+    led.issue(tok("c2"))
+    assert len(led.unconsumed()) == 1
+
+
+def test_duplicate_issue_followed_twice_is_fully_consumed():
+    led = Ledger()
+    led.issue(tok("c2"))
+    led.issue(tok("c2"))
+    led.observe(req(H + "?cursor=c2"))
+    led.observe(req(H + "?cursor=c2"))
+    assert led.unconsumed() == []
+
+
+def test_issued_twice_followed_once_is_reported_once():
+    led = Ledger()
+    led.issue(tok("c2"))
+    led.issue(tok("c2"))
+    led.observe(req(H + "?cursor=c2"))
+    with pytest.raises(UnconsumedCursorError) as ei:
+        led.check()
+    assert "1 pagination cursor(s)" in str(ei.value)
+
+
+def test_non_2xx_does_not_consume_and_retry_200_does():
+    led = Ledger()
+    led.issue(tok("c2"))
+    led.observe(req(H + "?cursor=c2"), 500)
+    assert len(led.unconsumed()) == 1
+    led.observe(req(H + "?cursor=c2"), 429)
+    assert len(led.unconsumed()) == 1
+    led.observe(req(H + "?cursor=c2"), 200)
+    assert led.unconsumed() == []
+    assert led.requests_seen == 3
+
+
+def test_one_request_consumes_one_issue_per_matching_entry():
     led = Ledger()
     led.issue(tok("abc", "https://api.test/a"))
     led.issue(tok("abc", "https://api.test/a?other=1"))  # same scope+token -> same entry
     led.issue(url_cursor("https://api.test/a?cursor=abc"))
     led.observe(req("https://api.test/a?cursor=abc"))
-    assert led.unconsumed() == []
+    (e,) = led.unconsumed()
+    assert e.cursor.token == "abc" and e.issued == 2 and e.followed == 1
 
 
 def test_link_and_next_pointing_at_same_url_collapse():

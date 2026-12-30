@@ -46,8 +46,9 @@ def test_async_walk_and_early_exit(ledger):
 
     asyncio.run(run(full=True))
     assert ledger.unconsumed() == []
-    asyncio.run(run(full=False))  # page 1 again: c2 is sticky-consumed, nothing new
-    assert ledger.unconsumed() == []
+    asyncio.run(run(full=False))  # page 1 again issues a new c2 that was not followed
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
 
 
 def test_async_early_exit_is_flagged(ledger):
@@ -125,6 +126,67 @@ def test_successful_follow_consumes_cursor(ledger):
     assert ledger.unconsumed() == []
 
 
+def test_refetched_page_requires_a_new_follow(ledger):
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(200, json={"items": [3]})
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        c.get(f"{BASE}/items", params={"cursor": "c2"})
+        c.get(f"{BASE}/items")
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_duplicate_issue_followed_twice_is_consumed(ledger):
+    follow_responses = iter([{"next_cursor": "c2"}, {"items": [3]}])
+
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(200, json=next(follow_responses))
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        c.get(f"{BASE}/items", params={"cursor": "c2"})
+        c.get(f"{BASE}/items", params={"cursor": "c2"})
+    assert ledger.unconsumed() == []
+    assert next(iter(ledger.entries.values())).followed == 2
+
+
+def test_non_2xx_follow_does_not_consume_cursor(ledger):
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(500)
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        assert c.get(f"{BASE}/items", params={"cursor": "c2"}).status_code == 500
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_retry_after_429_consumes_cursor_once(ledger):
+    statuses = iter([429, 200])
+
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            status = next(statuses)
+            return httpx.Response(status, json={"items": [3]} if status == 200 else None)
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        assert c.get(f"{BASE}/items", params={"cursor": "c2"}).status_code == 429
+        assert c.get(f"{BASE}/items", params={"cursor": "c2"}).status_code == 200
+    assert ledger.unconsumed() == []
+    entry = next(iter(ledger.entries.values()))
+    assert entry.issued == 1 and entry.followed == 1
+
+
 def test_callers_still_get_the_body(ledger):
     with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
         r = c.get(f"{BASE}/items")
@@ -175,6 +237,8 @@ def test_redirect_followed_inside_send_uses_final_request(ledger):
     def handler(request):
         if request.url.path == "/old":
             return httpx.Response(307, headers={"location": f"{BASE}/items"})
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(200, json={"items": [3]})
         return httpx.Response(200, json={"next_cursor": "c2"})
 
     with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
@@ -188,6 +252,31 @@ def test_allow_partial_exempts_cursors_issued_inside(ledger):
         with core.allow_partial():
             c.get(f"{BASE}/items")
     assert ledger.unconsumed() == []
+
+
+def test_allow_partial_page_after_full_walk_stays_clean(ledger):
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        assert walk(c) == [1, 2, 3, 4, 5]
+        with core.allow_partial():
+            c.get(f"{BASE}/items")
+    assert ledger.unconsumed() == []
+
+
+def test_allow_partial_page_before_full_walk_stays_clean(ledger):
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        with core.allow_partial():
+            c.get(f"{BASE}/items")
+        assert walk(c) == [1, 2, 3, 4, 5]
+    assert ledger.unconsumed() == []
+
+
+def test_allow_partial_page_then_normal_page_leaves_one_unconsumed(ledger):
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        with core.allow_partial():
+            c.get(f"{BASE}/items")
+        c.get(f"{BASE}/items")
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
 
 
 def test_malformed_json_and_errors_do_not_break_the_call(ledger):

@@ -51,9 +51,8 @@ class Cursor:
 @dataclass
 class Entry:
     cursor: Cursor
-    issued: int = 1
-    consumed: bool = False
-    exempt: bool = False
+    issued: int = 0
+    followed: int = 0
 
 
 @dataclass
@@ -112,18 +111,19 @@ class Ledger:
     def issue(self, c: Cursor, exempt: bool = False) -> None:
         e = self.entries.get(_key(c))
         if e is None:
-            self.entries[_key(c)] = Entry(c, exempt=exempt)
-        else:  # duplicate: one entry, `consumed` stays sticky
+            e = self.entries[_key(c)] = Entry(c)
+        if not exempt:
             e.issued += 1
-            e.exempt = e.exempt and exempt
 
-    def observe(self, req: RequestInfo) -> None:
+    def observe(self, req: RequestInfo, status: int = 200) -> None:
         self.requests_seen += 1
+        if not 200 <= status < 300:
+            return
         scope, pairs = normalize_url(req.url)
         values: set[str] | None = None
         for e in self.entries.values():
             c = e.cursor
-            if e.consumed or c.scope != scope:
+            if e.followed >= e.issued or c.scope != scope:
                 continue
             if c.token is not None:
                 if values is None:
@@ -132,10 +132,10 @@ class Ledger:
             else:
                 hit = c.query <= pairs  # stored pairs must all be present
             if hit:
-                e.consumed = True
+                e.followed += 1
 
     def unconsumed(self) -> list[Entry]:
-        return [e for e in self.entries.values() if not e.consumed and not e.exempt]
+        return [e for e in self.entries.values() if e.followed < e.issued]
 
     def check(self) -> None:
         open_ = self.unconsumed()

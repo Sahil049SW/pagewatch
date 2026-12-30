@@ -36,9 +36,9 @@ def _body_json(response: Any) -> Any:
         return None
 
 
-def _before(ledger: core.Ledger, request: Any) -> None:
+def _before(ledger: core.Ledger, request: Any, status: int) -> None:
     try:
-        ledger.observe(_request_info(request))
+        ledger.observe(_request_info(request), status)
     except Exception:
         pass
 
@@ -47,7 +47,7 @@ def _after(ledger: core.Ledger, request: Any, response: Any, streamed: bool) -> 
     try:
         final = response.request
         if str(final.url) != str(request.url):  # redirect followed inside send()
-            ledger.observe(_request_info(final))
+            ledger.observe(_request_info(final), response.status_code)
         body = None if streamed else _body_json(response)
         exempt = core.partial_active()
         for c in detect(str(final.url), response.status_code, response.headers, body):
@@ -63,7 +63,7 @@ def _wrap_sync(orig: Any) -> Any:
         if ledger is None:
             return orig(self, request, *args, **kwargs)
         response = orig(self, request, *args, **kwargs)
-        _before(ledger, request)
+        _before(ledger, request, response.status_code)
         _after(ledger, request, response, bool(kwargs.get("stream", False)))
         return response
 
@@ -77,7 +77,7 @@ def _wrap_async(orig: Any) -> Any:
         if ledger is None:
             return await orig(self, request, *args, **kwargs)
         response = await orig(self, request, *args, **kwargs)
-        _before(ledger, request)
+        _before(ledger, request, response.status_code)
         _after(ledger, request, response, bool(kwargs.get("stream", False)))
         return response
 
