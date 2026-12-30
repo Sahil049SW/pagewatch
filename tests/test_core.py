@@ -100,6 +100,36 @@ def test_token_form_body():
     assert led.unconsumed() == []
 
 
+def test_large_request_body_without_token_is_not_decoded_or_parsed(monkeypatch):
+    calls = {"decode": 0, "json": 0, "form": 0}
+
+    class CountingBytes(bytes):
+        def decode(self, *args, **kwargs):
+            calls["decode"] += 1
+            return super().decode(*args, **kwargs)
+
+    real_loads = json.loads
+    real_qsl = core.parse_qsl
+
+    def counting_loads(*args, **kwargs):
+        calls["json"] += 1
+        return real_loads(*args, **kwargs)
+
+    def counting_qsl(query, *args, **kwargs):
+        if len(query) > 1024:  # ignore URL query parsing; count only body parsing
+            calls["form"] += 1
+        return real_qsl(query, *args, **kwargs)
+
+    monkeypatch.setattr(core.json, "loads", counting_loads)
+    monkeypatch.setattr(core, "parse_qsl", counting_qsl)
+    led = Ledger()
+    led.issue(tok("abc"))
+    body = CountingBytes(b"x" * (6 * 1024 * 1024))
+    led.observe(req(H, body, "application/json"))
+    assert len(led.unconsumed()) == 1
+    assert calls == {"decode": 0, "json": 0, "form": 0}
+
+
 @pytest.mark.parametrize("body,ctype", [
     (b"\xff\xfe\x00", "application/json"),
     (b"{not json", "application/json"),

@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -193,6 +194,48 @@ def test_callers_still_get_the_body(ledger):
         assert r.json()["items"] == [1, 2] and r.text and r.content
 
 
+def test_large_json_response_detects_cursor(ledger):
+    def handler(request):
+        return httpx.Response(200, json={"next_cursor": "c2", "pad": "x" * (6 * 1024 * 1024)})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+@pytest.mark.parametrize("headers", [
+    {"content-type": "text/plain"},
+    {},
+], ids=["text/plain", "no-content-type"])
+def test_json_cursor_detected_regardless_of_content_type(ledger, headers):
+    def handler(request):
+        return httpx.Response(200, content=b'{"next_cursor": "c2"}', headers=headers)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_plain_json_without_cursor_keys_skips_json_loads(ledger, monkeypatch):
+    calls = []
+    real_loads = json.loads
+
+    def counting_loads(*args, **kwargs):
+        calls.append(1)
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(hooks.json, "loads", counting_loads)
+
+    def handler(request):
+        return httpx.Response(200, content=b'{"items": [1, 2, 3]}', headers={"content-type": "application/json"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+    assert calls == []
+
+
 def test_streamed_response_is_untouched_and_link_header_still_caught(ledger):
     def handler(request):
         return httpx.Response(
@@ -230,6 +273,46 @@ def test_post_body_cursor_consumes(ledger):
     with httpx.Client(transport=httpx.MockTransport(handler)) as c:
         c.post(f"{BASE}/search", json={"q": "x"})
         c.post(f"{BASE}/search", json={"q": "x", "after": "c2"})
+    assert ledger.unconsumed() == []
+
+
+def test_post_json_body_without_content_type_consumes_cursor(ledger):
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"items": [3]})
+        return httpx.Response(200, json={"next_cursor": "abc"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        c.post(f"{BASE}/items", content=b'{"cursor":"abc"}')
+    assert ledger.unconsumed() == []
+
+
+@pytest.mark.parametrize("token", ["b2ZmOjEwMA==", "a/b+c=="])
+def test_form_post_percent_encoded_cursor_consumes(ledger, token):
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"items": [3]})
+        return httpx.Response(200, json={"next_cursor": token})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        c.post(f"{BASE}/items", data={"cursor": token})
+    assert ledger.unconsumed() == []
+
+
+def test_json_post_ascii_escaped_token_consumes(ledger):
+    token = "café"
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"items": [3]})
+        return httpx.Response(200, json={"next_cursor": token})
+
+    body = json.dumps({"cursor": token}, ensure_ascii=True).encode()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        c.post(f"{BASE}/items", content=body, headers={"content-type": "application/json"})
     assert ledger.unconsumed() == []
 
 

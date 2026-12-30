@@ -8,7 +8,6 @@ from typing import Any
 from . import core
 from .detectors import detect
 
-_MAX_BODY = 5 * 1024 * 1024
 _orig: dict[str, Any] = {}
 
 
@@ -26,10 +25,10 @@ def _request_info(req: Any) -> core.RequestInfo:
 
 def _body_json(response: Any) -> Any:
     try:
-        if "json" not in response.headers.get("content-type", "").lower():
-            return None
         content = response.content  # already read for non-streamed sends
-        if len(content) > _MAX_BODY:
+        if not content.lstrip().startswith(b"{"):
+            return None
+        if not any(k in content for k in (b'"next_cursor"', b'"nextPageToken"', b'"next"')):
             return None
         return json.loads(content)
     except Exception:

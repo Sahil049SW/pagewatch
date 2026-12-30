@@ -6,7 +6,7 @@ import contextvars
 import json
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Literal
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urljoin, urlsplit
 
 Scope = tuple[str, str, str]  # (scheme, netloc, path)
 Pairs = frozenset  # frozenset[tuple[str, str]] of decoded query pairs
@@ -77,22 +77,28 @@ def _leaves(node: Any, out: set[str], depth: int) -> None:
             _leaves(v, out, depth + 1)
 
 
-def _body_values(req: RequestInfo) -> set[str]:
+def _body_values(req: RequestInfo, tokens: list[str]) -> set[str]:
     """Exact string leaves of a JSON body, or values of a form body. Else empty."""
-    if not req.body:
+    body = req.body
+
+    def token_in_body(t: str) -> bool:
+        escaped = json.dumps(t)[1:-1]
+        forms = (t, quote_plus(t), quote(t, safe=""), escaped, escaped.replace("/", "\\/"))
+        return any(f.encode("utf-8") in body for f in forms)
+
+    if not body or not any(t and token_in_body(t) for t in tokens):
         return set()
-    ctype = (req.content_type or "").lower()
     try:
-        text = req.body.decode("utf-8")
+        text = body.decode("utf-8")
     except UnicodeDecodeError:
         return set()
     out: set[str] = set()
-    if "json" in ctype:
+    if text.lstrip().startswith(("{", "[")):
         try:
             _leaves(json.loads(text), out, 0)
         except ValueError:
             pass
-    elif "x-www-form-urlencoded" in ctype:
+    elif "x-www-form-urlencoded" in (req.content_type or "").lower():
         out = {v for _, v in parse_qsl(text, keep_blank_values=True)}
     return out
 
@@ -127,7 +133,13 @@ class Ledger:
                 continue
             if c.token is not None:
                 if values is None:
-                    values = {v for _, v in pairs} | _body_values(req)
+                    tokens = [
+                        o.cursor.token for o in self.entries.values()
+                        if o.cursor.token is not None
+                        and o.followed < o.issued
+                        and o.cursor.scope == scope
+                    ]
+                    values = {v for _, v in pairs} | _body_values(req, tokens)
                 hit = c.token in values
             else:
                 hit = c.query <= pairs  # stored pairs must all be present
