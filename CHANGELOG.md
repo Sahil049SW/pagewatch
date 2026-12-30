@@ -7,7 +7,9 @@
 - Cursors are detected regardless of response body size or content type, including JSON and
   form-encoded request bodies.
 - Installs are reference-counted and thread-safe, and uninstalling leaves later patches alone.
-- Ledgers are isolated per thread or task, and nested `watch()` calls reuse the outer ledger.
+- Ledgers are per watching thread or task, and nested `watch()` calls reuse the outer ledger,
+  including in child tasks. Worker threads started without a copied context share the newest
+  active ledger.
 - Hook errors are recorded and fail `check()` with a clear message instead of being silently ignored.
 - A warning is emitted when `httpx` is missing.
 - `allow_partial()` no longer leaks into child tasks that outlive its block.

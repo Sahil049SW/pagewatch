@@ -615,3 +615,48 @@ def test_watch_context_manager_raises_on_exit_and_restores_httpx():
     with pagewatch.watch():  # full walk: no error
         with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
             walk(c)
+
+
+def test_nested_watch_in_asyncio_child_task_reuses_outer():
+    import pagewatch
+
+    async def main():
+        with pagewatch.watch() as outer:
+            async def child():
+                with pagewatch.watch() as inner:
+                    return inner is outer
+            return await asyncio.create_task(child())
+
+    assert asyncio.run(main())
+    assert not hooks.is_installed() and core._stack == []
+
+
+def test_child_task_outliving_watch_uses_newer_active_ledger():
+    import pagewatch
+
+    async def main():
+        release = asyncio.Event()
+
+        async def child():
+            await release.wait()
+            return core.current()
+
+        with pagewatch.watch():
+            task = asyncio.create_task(child())
+        with pagewatch.watch() as second:
+            release.set()
+            return await task, second
+
+    seen, second = asyncio.run(main())
+    assert seen is second
+    assert not hooks.is_installed() and core._stack == []
+
+
+def test_every_install_pairs_with_one_uninstall():
+    assert hooks.install() is True
+    try:
+        assert hooks.install() is False
+    finally:
+        hooks.uninstall()
+        hooks.uninstall()
+    assert not hooks.is_installed()

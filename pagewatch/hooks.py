@@ -93,7 +93,11 @@ def _wrap_async(orig: Any) -> Any:
 
 
 def install() -> bool:
-    """Patch httpx. Returns True if newly installed, False if already installed or no httpx."""
+    """Patch httpx. Returns True if newly installed, False if already installed or no httpx.
+
+    Every install() call, including one that returns False, must be paired with
+    exactly one uninstall().
+    """
     global _count
     with _lock:
         try:

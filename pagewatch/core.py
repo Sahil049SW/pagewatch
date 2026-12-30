@@ -116,52 +116,72 @@ class Ledger:
     entries: dict[tuple, Entry] = field(default_factory=dict)
     requests_seen: int = 0
     errors: list[str] = field(default_factory=list)
+    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
 
     def error(self, exc: BaseException) -> None:
-        self.errors.append(f"{type(exc).__name__}: {exc}")
+        message = f"{type(exc).__name__}: {exc}"  # str(exc) may run user code
+        with self._lock:
+            self.errors.append(message)
 
     def issue(self, c: Cursor, exempt: bool = False) -> None:
-        e = self.entries.get(_key(c))
-        if e is None:
-            e = self.entries[_key(c)] = Entry(c)
-        if not exempt:
-            e.issued += 1
+        with self._lock:
+            e = self.entries.get(_key(c))
+            if e is None:
+                e = self.entries[_key(c)] = Entry(c)
+            if not exempt:
+                e.issued += 1
 
     def observe(self, req: RequestInfo, status: int = 200) -> None:
-        self.requests_seen += 1
-        if not 200 <= status < 300:
-            return
-        scope, pairs = normalize_url(req.url)
-        values: set[str] | None = None
-        for e in self.entries.values():
-            c = e.cursor
-            if e.followed >= e.issued or c.scope != scope:
-                continue
-            if c.token is not None:
-                if values is None:
-                    tokens = [
-                        o.cursor.token for o in self.entries.values()
-                        if o.cursor.token is not None
-                        and o.followed < o.issued
-                        and o.cursor.scope == scope
-                    ]
-                    values = {v for _, v in pairs} | _body_values(req, tokens)
-                hit = c.token in values
-            else:
-                hit = c.query <= pairs  # stored pairs must all be present
-            if hit:
-                e.followed += 1
+        with self._lock:
+            self.requests_seen += 1
+            if not 200 <= status < 300:
+                return
+            scope, pairs = normalize_url(req.url)
+            values: set[str] | None = None
+            for e in self.entries.values():
+                c = e.cursor
+                if e.followed >= e.issued or c.scope != scope:
+                    continue
+                if c.token is not None:
+                    if values is None:
+                        tokens = [
+                            o.cursor.token for o in self.entries.values()
+                            if o.cursor.token is not None
+                            and o.followed < o.issued
+                            and o.cursor.scope == scope
+                        ]
+                        values = {v for _, v in pairs} | _body_values(req, tokens)
+                    hit = c.token in values
+                else:
+                    hit = c.query <= pairs  # stored pairs must all be present
+                if hit:
+                    e.followed += 1
 
-    def unconsumed(self) -> list[Entry]:
+    def _unconsumed(self) -> list[Entry]:
         return [e for e in self.entries.values() if e.followed < e.issued]
 
+    def unconsumed(self) -> list[Entry]:
+        with self._lock:
+            return self._unconsumed()
+
     def check(self) -> None:
-        if self.errors:
+        with self._lock:
+            errors = list(self.errors)
+            open_ = self._unconsumed()
+        if errors:
             raise AssertionError(
                 "pagewatch: internal error(s) while observing requests:\n"
-                + "\n".join(f"  - {e}" for e in self.errors)
+                + "\n".join(f"  - {e}" for e in errors)
             )
-        open_ = self.unconsumed()
         if open_:
             raise UnconsumedCursorError(open_)
 
@@ -201,10 +221,15 @@ def _owner() -> object:
         return (threading.get_ident(), None)
 
 
+def _is_active(led: Ledger) -> bool:
+    with _stack_lock:
+        return any(item is led for item in _stack)
+
+
 def _own_current() -> Ledger | None:
-    owned = _owned.get()
-    if owned and owned[-1][1] == _owner():
-        return owned[-1][0]
+    for led, _ in reversed(_owned.get()):
+        if _is_active(led):
+            return led
     return None
 
 
@@ -231,9 +256,9 @@ def stop() -> Ledger | None:
 
 
 def current() -> Ledger | None:
-    owned = _owned.get()
-    if owned:
-        return owned[-1][0]
+    led = _own_current()
+    if led is not None:
+        return led
     with _stack_lock:
         return _stack[-1] if _stack else None
 

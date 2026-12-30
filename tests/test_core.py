@@ -355,3 +355,34 @@ def test_stop_only_removes_ledger_started_in_this_context():
         assert core.current() is outer
     finally:
         core.stop()
+
+
+def test_two_threads_sharing_one_ledger():
+    led = Ledger()
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run(name):
+        try:
+            barrier.wait(timeout=5)
+            for i in range(200):
+                token = f"{name}-{i}"
+                led.issue(tok(token))
+                led.observe(req(H))
+            for i in range(200):
+                led.observe(req(f"{H}?cursor={name}-{i}"))
+                led.unconsumed()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(name,)) for name in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(led.entries) == 400
+    assert led.requests_seen == 800
+    assert all(e.issued == e.followed == 1 for e in led.entries.values())
+    assert led.unconsumed() == []
+    led.check()

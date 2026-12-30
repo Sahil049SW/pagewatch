@@ -4,7 +4,8 @@ Catch API pagination cursors your code never followed.
 
 A sync job that reads page 1 of 3 and stops still gets a 200 and a non-empty list, so the test
 passes and you ship a silent data-loss bug. pagewatch watches your `httpx` traffic in-process (no
-proxy, no dependencies) and fails the test when the API said "there's more" and you never asked.
+proxy, no runtime dependencies beyond pluggy) and fails the test when the API said "there's more"
+and you never asked.
 
 ```text
 $ pytest --pagewatch
@@ -29,6 +30,10 @@ with pagewatch.allow_partial():
 
 or `@pytest.mark.pagewatch_allow_partial` on the test. Outside pytest:
 `with pagewatch.watch(): ...` raises `UnconsumedCursorError` on exit.
+
+`pagewatch.install()` returns False if httpx is already patched or httpx is not installed.
+Every `install()` call, including one that returns False, must be paired with exactly one
+`uninstall()`.
 
 ## What it detects (top-level only)
 
@@ -59,7 +64,7 @@ its own error, and the result is FAILED rather than a teardown ERROR.
 - A token that equals another param's value (`next_cursor: "100"` and `?limit=100`) counts as
   followed.
 - Multipart request bodies are not inspected.
-- The same token on two different query filters on one path is counted once.
+- The same token on two different query filters on one path is stored as one entry.
 - Large bodies that contain a token are decoded and parsed in full.
 - Worker threads started without a copied context record into the newest active ledger.
 - `allow_partial()` is a contextvar and does not cross `ThreadPoolExecutor` boundaries.
