@@ -62,8 +62,8 @@ def _wrap_sync(orig: Any) -> Any:
         ledger = core.current()
         if ledger is None:
             return orig(self, request, *args, **kwargs)
-        _before(ledger, request)
         response = orig(self, request, *args, **kwargs)
+        _before(ledger, request)
         _after(ledger, request, response, bool(kwargs.get("stream", False)))
         return response
 
@@ -76,8 +76,8 @@ def _wrap_async(orig: Any) -> Any:
         ledger = core.current()
         if ledger is None:
             return await orig(self, request, *args, **kwargs)
-        _before(ledger, request)
         response = await orig(self, request, *args, **kwargs)
+        _before(ledger, request)
         _after(ledger, request, response, bool(kwargs.get("stream", False)))
         return response
 

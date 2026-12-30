@@ -59,6 +59,72 @@ def test_async_early_exit_is_flagged(ledger):
     assert len(ledger.unconsumed()) == 1
 
 
+def test_sync_failed_follow_leaves_cursor_unconsumed(ledger):
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            raise httpx.ConnectError("boom")
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        assert c.get(f"{BASE}/items").json()["next_cursor"] == "c2"
+        with pytest.raises(httpx.ConnectError):
+            c.get(f"{BASE}/items", params={"cursor": "c2"})
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_async_failed_follow_leaves_cursor_unconsumed(ledger):
+    async def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            raise httpx.ConnectError("boom")
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            assert (await c.get(f"{BASE}/items")).json()["next_cursor"] == "c2"
+            with pytest.raises(httpx.ConnectError):
+                await c.get(f"{BASE}/items", params={"cursor": "c2"})
+
+    asyncio.run(run())
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_async_cancelled_follow_leaves_cursor_unconsumed(ledger):
+    async def run():
+        started = asyncio.Event()
+
+        async def handler(request):
+            if request.url.params.get("cursor") == "c2":
+                started.set()
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={"next_cursor": "c2"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            assert (await c.get(f"{BASE}/items")).json()["next_cursor"] == "c2"
+            task = asyncio.create_task(c.get(f"{BASE}/items", params={"cursor": "c2"}))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    (e,) = ledger.unconsumed()
+    assert e.cursor.target == "c2"
+
+
+def test_successful_follow_consumes_cursor(ledger):
+    def handler(request):
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(200, json={"items": [3]})
+        return httpx.Response(200, json={"next_cursor": "c2"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        c.get(f"{BASE}/items")
+        c.get(f"{BASE}/items", params={"cursor": "c2"})
+    assert ledger.unconsumed() == []
+
+
 def test_callers_still_get_the_body(ledger):
     with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
         r = c.get(f"{BASE}/items")
