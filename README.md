@@ -58,8 +58,10 @@ its own error, and the result is FAILED rather than a teardown ERROR.
   `response_metadata.next_cursor`), JSON bodies of streamed responses (headers are still checked).
 - A token that equals another param's value (`next_cursor: "100"` and `?limit=100`) counts as
   followed.
-- Multipart request bodies are not parsed.
-- The same token from two different query filters on one path is matched as one cursor.
+- Multipart request bodies are not inspected.
+- The same token on two different query filters on one path is counted once.
+- Large bodies that contain a token are decoded and parsed in full.
+- Worker threads started without a copied context record into the newest active ledger.
 - `allow_partial()` is a contextvar and does not cross `ThreadPoolExecutor` boundaries.
 - Cursors are tracked per test only.
 - Recent httpx versions replace a URL's query string with client-level `params`. If you follow a
