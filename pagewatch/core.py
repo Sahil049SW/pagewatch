@@ -114,6 +114,10 @@ def _key(c: Cursor) -> tuple:
 class Ledger:
     entries: dict[tuple, Entry] = field(default_factory=dict)
     requests_seen: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    def error(self, exc: BaseException) -> None:
+        self.errors.append(f"{type(exc).__name__}: {exc}")
 
     def issue(self, c: Cursor, exempt: bool = False) -> None:
         e = self.entries.get(_key(c))
@@ -151,6 +155,11 @@ class Ledger:
         return [e for e in self.entries.values() if e.followed < e.issued]
 
     def check(self) -> None:
+        if self.errors:
+            raise AssertionError(
+                "pagewatch: internal error(s) while observing requests:\n"
+                + "\n".join(f"  - {e}" for e in self.errors)
+            )
         open_ = self.unconsumed()
         if open_:
             raise UnconsumedCursorError(open_)
@@ -229,20 +238,30 @@ def current() -> Ledger | None:
 
 
 # --- allow_partial (contextvar; does not cross ThreadPoolExecutor in v0.1) -----------
-_partial: contextvars.ContextVar[bool] = contextvars.ContextVar("pagewatch_partial", default=False)
+class _Partial:
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+
+_partial: contextvars.ContextVar[_Partial | None] = contextvars.ContextVar("pagewatch_partial", default=None)
 
 
 def partial_active() -> bool:
-    return _partial.get()
+    token = _partial.get()
+    return bool(token is not None and token.active)
 
 
 @contextlib.contextmanager
 def allow_partial() -> Iterator[None]:
     """Cursors issued inside this block are exempt from the unconsumed check."""
-    tok = _partial.set(True)
+    token = _Partial()
+    tok = _partial.set(token)
     try:
         yield
     finally:
+        token.active = False
         _partial.reset(tok)
 
 

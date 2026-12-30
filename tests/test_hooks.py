@@ -379,6 +379,29 @@ def test_internal_bug_never_breaks_user_request(ledger, monkeypatch):
     monkeypatch.setattr(hooks, "detect", lambda *a, **k: 1 / 0)
     with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
         assert c.get(f"{BASE}/items").status_code == 200
+    with pytest.raises(AssertionError, match="ZeroDivisionError: division by zero"):
+        ledger.check()
+
+
+def test_ledger_error_never_breaks_user_request(ledger, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("ledger broke")
+
+    monkeypatch.setattr(ledger, "observe", boom)
+    with httpx.Client(transport=httpx.MockTransport(fake_api)) as c:
+        assert c.get(f"{BASE}/items").status_code == 200
+    with pytest.raises(AssertionError, match="RuntimeError: ledger broke"):
+        ledger.check()
+
+
+def test_watch_warns_when_httpx_missing(monkeypatch):
+    import sys
+    import pagewatch
+
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    with pytest.warns(UserWarning, match="nothing is being watched"):
+        with pagewatch.watch():
+            pass
 
 
 def test_nothing_recorded_without_active_ledger():

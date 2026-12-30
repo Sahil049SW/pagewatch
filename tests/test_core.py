@@ -286,6 +286,31 @@ def test_allow_partial_inherited_by_asyncio_tasks():
     assert asyncio.run(main()) is True
 
 
+def test_allow_partial_child_task_outliving_block_stops_being_exempt():
+    async def main():
+        release = asyncio.Event()
+
+        async def child():
+            await release.wait()
+            return core.partial_active()
+
+        with core.allow_partial():
+            task = asyncio.create_task(child())
+        release.set()
+        return await task
+
+    assert asyncio.run(main()) is False
+
+
+def test_allow_partial_copied_thread_context_stops_being_exempt():
+    import contextvars
+
+    with core.allow_partial():
+        ctx = contextvars.copy_context()
+        assert ctx.run(core.partial_active) is True
+    assert ctx.run(core.partial_active) is False
+
+
 def test_start_stop_stack():
     assert core.current() is None
     outer = core.start()

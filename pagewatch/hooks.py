@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import json
 import threading
+import warnings
 from typing import Any
 
 from . import core
@@ -42,8 +43,8 @@ def _body_json(response: Any) -> Any:
 def _before(ledger: core.Ledger, request: Any, status: int) -> None:
     try:
         ledger.observe(_request_info(request), status)
-    except Exception:
-        pass
+    except Exception as e:
+        ledger.error(e)
 
 
 def _after(ledger: core.Ledger, request: Any, response: Any, streamed: bool) -> None:
@@ -55,8 +56,8 @@ def _after(ledger: core.Ledger, request: Any, response: Any, streamed: bool) -> 
         exempt = core.partial_active()
         for c in detect(str(final.url), response.status_code, response.headers, body):
             ledger.issue(c, exempt)
-    except Exception:
-        pass
+    except Exception as e:
+        ledger.error(e)
 
 
 def _wrap_sync(orig: Any) -> Any:
@@ -94,6 +95,10 @@ def install() -> bool:
         try:
             import httpx
         except ImportError:
+            warnings.warn(
+                "pagewatch: httpx is not installed; nothing is being watched",
+                stacklevel=2,
+            )
             return False
         newly_installed = _count == 0
         if newly_installed:

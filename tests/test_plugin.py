@@ -1,4 +1,5 @@
 """End-to-end through a real pytest subprocess (in-process runs would double-patch httpx)."""
+import pytest
 
 PRELUDE = '''
 import httpx, pytest, pagewatch
@@ -100,6 +101,32 @@ def test_unconfigure_disabled_leaves_active_install():
         assert hooks.is_installed()
     finally:
         hooks.uninstall()
+
+
+def test_configure_enabled_warns_when_httpx_missing(monkeypatch):
+    import sys
+    from pagewatch import pytest_plugin
+
+    class Config:
+        def getoption(self, name):
+            return True
+
+        def getini(self, name):
+            return False
+
+        def addinivalue_line(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    with pytest.warns(UserWarning, match="nothing is being watched"):
+        pytest_plugin.pytest_configure(Config())
+
+
+def test_pyproject_declares_pluggy_dependency():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    assert '"pluggy>=1.2"' in text
 
 
 def test_plugin_is_registered_and_marker_known(pytester):

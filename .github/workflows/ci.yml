@@ -9,15 +9,21 @@ jobs:
       matrix:
         python: ["3.10", "3.11", "3.12", "3.13"]
         httpx: [""]
+        respx: [""]
         include:
           - python: "3.10"
             httpx: "httpx==0.24.0"
+            respx: "respx==0.21.1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -e ".[dev]"
+      - if: matrix.respx != ''
+        run: pip install "${{ matrix.respx }}"
       - if: matrix.httpx != ''
         run: pip install "${{ matrix.httpx }}"
+      - if: matrix.httpx != ''
+        run: pip check
       - run: python -m pytest -q
